@@ -39,6 +39,10 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.zip.GZIPInputStream;
+import java.io.InputStream;
+import java.io.PushbackInputStream;
 
 /**
  * Parses an hprof heap dump file in binary format.  The hprof dump file format is documented in
@@ -49,10 +53,64 @@ public class HprofParser {
   private RecordHandler handler;
   private HashMap<Long, ClassInfo> classMap;
 
+  /** What the parser could not read; empty when the whole dump was parsed. */
+  private final List<String> problems = new ArrayList<>();
+  private boolean complete = true;
+  private boolean firstPass;
+  private long recordsParsed;
+  private long instancesWithoutClass;
+
   public HprofParser(RecordHandler handler) {
     this.handler = handler;
     classMap = new HashMap<Long, ClassInfo>();
   } 
+
+  /** Problems met while parsing (unknown records skipped, truncation, unreadable data), in file order. */
+  public List<String> getProblems() {
+    return problems;
+  }
+
+  /** True when every record of the dump was read; false when parsing stopped early or skipped data. */
+  public boolean isComplete() {
+    return complete;
+  }
+
+  private void problem(String msg) {
+    complete = false;
+    if (firstPass) {
+      problems.add(msg);
+    }
+  }
+
+  /** Opens the dump, decompressing it when it is gzip-compressed (jcmd GC.heap_dump -gz). */
+  private static DataInputStream open(File file) throws IOException {
+    PushbackInputStream in = new PushbackInputStream(new FileInputStream(file), 2);
+    int b0 = in.read(), b1 = in.read();
+    if (b1 >= 0) in.unread(b1);
+    if (b0 >= 0) in.unread(b0);
+    InputStream s = (b0 == 0x1f && b1 == 0x8b) ? new GZIPInputStream(in, 1 << 16) : in;
+    return new DataInputStream(new BufferedInputStream(s, 1 << 16));
+  }
+
+  /**
+   * Reads records until the end of the dump. A record the parser cannot read stops the pass; everything read
+   * before it is kept. Both passes stop at the same record, because parsing is deterministic.
+   */
+  private void parseRecords(DataInputStream in, int idSize, boolean isFirstPass) throws IOException {
+    firstPass = isFirstPass;
+    recordsParsed = 0;
+    try {
+      boolean done;
+      do {
+        done = parseRecord(in, idSize, isFirstPass);
+        if (!done) recordsParsed++;
+      } while (!done);
+    } catch (EOFException e) {
+      problem("dump truncated: end of file inside record " + recordsParsed + "; records before it are kept");
+    } catch (HprofParserException | IllegalStateException | IllegalArgumentException e) {
+      problem("parsing stopped at record " + recordsParsed + ": " + e.getMessage() + "; records before it are kept");
+    }
+  }
 
   public void parse(File file) throws IOException {
 
@@ -74,8 +132,7 @@ public class HprofParser {
      *   [u1]* - body
      */
 
-    FileInputStream fs = new FileInputStream(file);
-    DataInputStream in = new DataInputStream(new BufferedInputStream(fs));
+    DataInputStream in = open(file);
 
     // header
     String format = readUntilNull(in);
@@ -84,21 +141,19 @@ public class HprofParser {
     handler.header(format, idSize, startTime);
 
     // records
-    boolean done;
-    do {
-      done = parseRecord(in, idSize, true);
-    } while (!done);
+    parseRecords(in, idSize, true);
     in.close();
 
-    FileInputStream fsSecond = new FileInputStream(file);
-    DataInputStream inSecond = new DataInputStream(new BufferedInputStream(fsSecond));
+    DataInputStream inSecond = open(file);
     readUntilNull(inSecond); // format
     inSecond.readInt(); // idSize
     inSecond.readLong(); // startTime
-    do {
-      done = parseRecord(inSecond, idSize, false);
-    } while (!done);
+    parseRecords(inSecond, idSize, false);
     inSecond.close();
+    if (instancesWithoutClass > 0) {
+      complete = false;
+      problems.add(instancesWithoutClass + " instances skipped: their class dump was not read");
+    }
     handler.finished();
   }
 
@@ -276,7 +331,15 @@ public class HprofParser {
           handler.heapDump();
         }
         while (bytesLeft > 0) {
-          bytesLeft -= parseHeapDump(in, idSize, isFirstPass);
+          try {
+            bytesLeft -= parseHeapDump(in, idSize, isFirstPass);
+          } catch (UnknownSubRecordException e) {
+            bytesLeft -= 1;
+            problem("unknown heap dump sub-record type 0x" + Integer.toHexString(e.tag & 0xff) + " in record "
+                + recordsParsed + ": skipped the rest of the segment (" + bytesLeft + " bytes)");
+            skipFully(in, bytesLeft);
+            bytesLeft = 0;
+          }
         }
         if (!isFirstPass) {
           handler.heapDumpEnd();
@@ -289,7 +352,15 @@ public class HprofParser {
           handler.heapDumpSegment();
         }
         while (bytesLeft > 0) {
-          bytesLeft -= parseHeapDump(in, idSize, isFirstPass);
+          try {
+            bytesLeft -= parseHeapDump(in, idSize, isFirstPass);
+          } catch (UnknownSubRecordException e) {
+            bytesLeft -= 1;
+            problem("unknown heap dump sub-record type 0x" + Integer.toHexString(e.tag & 0xff) + " in record "
+                + recordsParsed + ": skipped the rest of the segment (" + bytesLeft + " bytes)");
+            skipFully(in, bytesLeft);
+            bytesLeft = 0;
+          }
         }
         break;
 
@@ -326,7 +397,10 @@ public class HprofParser {
         break;
 
       default:
-        throw new HprofParserException("Unexpected top-level record type: " + tag);
+        // every top-level record carries its length, so an unknown one can be stepped over
+        problem("unknown top-level record type 0x" + Integer.toHexString(tag & 0xff) + " (record " + recordsParsed
+            + ", " + bytesLeft + " bytes): skipped");
+        skipFully(in, bytesLeft);
     }
     
     return false;
@@ -710,7 +784,7 @@ public class HprofParser {
         break;
 
       default:
-        throw new HprofParserException("Unexpected heap dump sub-record type: " + tag);
+        throw new UnknownSubRecordException(tag);
     }
 
     return bytesRead;
@@ -727,6 +801,11 @@ public class HprofParser {
     long nextClass = i.classObjId;
     while (nextClass != 0) {
       ClassInfo ci = classMap.get(nextClass);
+      if (ci == null) {
+        // the class dump was not read (dump cut before it); the instance's fields cannot be decoded
+        instancesWithoutClass++;
+        return;
+      }
       nextClass = ci.superClassObjId;
       for (InstanceField field : ci.instanceFields) {
         Value<?> v = null;
@@ -780,7 +859,7 @@ public class HprofParser {
     long id = -1;
     if (idSize == 4) {
       id = in.readInt();
-      id &= 0x00000000ffffffff;     // undo sign extension
+      id &= 0xffffffffL;     // undo sign extension
     } else if (idSize == 8) {
       id = in.readLong();
     } else {
@@ -792,6 +871,27 @@ public class HprofParser {
 
  
   /* Utility */
+
+  /** A heap dump sub-record the parser does not know; sub-records carry no length, so the segment's rest is lost. */
+  private static final class UnknownSubRecordException extends RuntimeException {
+    final byte tag;
+    UnknownSubRecordException(byte tag) {
+      super("Unexpected heap dump sub-record type: " + tag);
+      this.tag = tag;
+    }
+  }
+
+  private static void skipFully(DataInput in, long n) throws IOException {
+    while (n > 0) {
+      int k = (int) Math.min(n, Integer.MAX_VALUE);
+      int s = in.skipBytes(k);
+      if (s <= 0) {
+        in.readByte();    // throws EOFException at the end of the file
+        s = 1;
+      }
+      n -= s;
+    }
+  }
 
   private int mySkipBytes(int n, DataInput in) throws IOException {
     int bytesRead = 0;
