@@ -511,6 +511,50 @@ public class HprofParser {
         bytesRead += idSize + 8;
         break;
 
+      // Android ART sub-records (art/runtime/hprof/hprof.cc)
+      case (byte) 0x89:   // root interned string
+      case (byte) 0x8a:   // root finalizing
+      case (byte) 0x8b:   // root debugger
+      case (byte) 0x8c:   // root reference cleanup
+      case (byte) 0x8d:   // root VM internal
+      case (byte) 0x90:   // unreachable
+        l1 = readId(idSize, in);
+        if (isFirstPass) {
+          handler.rootAndroid(tag & 0xff, l1);
+        }
+        bytesRead += idSize;
+        break;
+
+      case (byte) 0x8e:   // root JNI monitor: object, thread serial number, stack depth
+        l1 = readId(idSize, in);
+        i1 = in.readInt();
+        i2 = in.readInt();
+        if (isFirstPass) {
+          handler.rootJNIMonitor(l1, i1, i2);
+        }
+        bytesRead += idSize + 8;
+        break;
+
+      case (byte) 0xc3:   // primitive array without data: object, stack trace serial, length, element type
+        l1 = readId(idSize, in);
+        i1 = in.readInt();
+        i2 = in.readInt();
+        b1 = in.readByte();
+        if (isFirstPass) {
+          handler.primArrayNoDataDump(l1, i1, i2, b1);
+        }
+        bytesRead += idSize + 9;
+        break;
+
+      case (byte) 0xfe:   // heap dump info: heap type, heap name string id; applies to the sub-records after it
+        i1 = in.readInt();
+        l1 = readId(idSize, in);
+        if (isFirstPass) {
+          handler.heapDumpInfo(i1, l1);
+        }
+        bytesRead += 4 + idSize;
+        break;
+
       case 0x20:
         // Class dump
         l1 = readId(idSize, in);

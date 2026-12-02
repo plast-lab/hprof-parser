@@ -148,15 +148,45 @@ public class RobustParseTest {
 
   @Test
   public void unknownSubRecordLosesOnlyTheRestOfItsSegment() throws IOException {
-    byte[] bad = concat(intArray(100), new byte[] {(byte) 0x8e, 9, 9, 9, 9}, intArray(101));
+    byte[] bad = concat(intArray(100), new byte[] {(byte) 0x7e, 9, 9, 9, 9}, intArray(101));
     byte[] dump = concat(header(), record(0x1c, bad), record(0x1c, intArray(102)), record(0x2c, new byte[0]));
     List<String> problems = new ArrayList<>();
     boolean[] complete = new boolean[1];
     Collect c = parse(dump, false, problems, complete);
     assertFalse(complete[0]);
     assertEquals(1, problems.size());
-    assertTrue(problems.get(0), problems.get(0).contains("0x8e"));
+    assertTrue(problems.get(0), problems.get(0).contains("0x7e"));
     assertEquals(Arrays.asList(100L, 102L), c.arrays);
+  }
+
+  @Test
+  public void androidSubRecordsAreParsed() throws IOException {
+    ByteArrayOutputStream b = new ByteArrayOutputStream();
+    DataOutputStream o = new DataOutputStream(b);
+    o.writeByte(0xfe); o.writeInt(1); o.writeLong(7);                     // heap dump info
+    for (int tag : new int[] {0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x90}) {      // id-only roots
+      o.writeByte(tag); o.writeLong(tag);
+    }
+    o.writeByte(0x8e); o.writeLong(5); o.writeInt(1); o.writeInt(2);      // JNI monitor
+    o.writeByte(0xc3); o.writeLong(6); o.writeInt(0); o.writeInt(3); o.writeByte(10);   // array without data
+    final List<Integer> seen = new ArrayList<>();
+    Collect c = new Collect() {
+      @Override public void rootAndroid(int tag, long objId) { seen.add(tag); }
+      @Override public void rootJNIMonitor(long objId, int t, int d) { seen.add(0x8e); }
+      @Override public void primArrayNoDataDump(long objId, int s, int n, byte e) { seen.add(0xc3); }
+      @Override public void heapDumpInfo(int heapType, long name) { seen.add(0xfe); }
+    };
+    byte[] dump = concat(header(), record(0x1c, concat(b.toByteArray(), intArray(100))), record(0x2c, new byte[0]));
+    File f = File.createTempFile("android", ".hprof");
+    f.deleteOnExit();
+    try (FileOutputStream out = new FileOutputStream(f)) {
+      out.write(dump);
+    }
+    HprofParser p = new HprofParser(c);
+    p.parse(f);
+    assertTrue(p.getProblems().toString(), p.isComplete());
+    assertEquals(Arrays.asList(0xfe, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x90, 0x8e, 0xc3), seen);
+    assertEquals(Arrays.asList(100L), c.arrays);
   }
 
   @Test

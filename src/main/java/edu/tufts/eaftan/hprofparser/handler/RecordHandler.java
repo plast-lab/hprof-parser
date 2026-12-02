@@ -126,4 +126,18 @@ public interface RecordHandler {
 
   public abstract void finished();
 
+  /* Android ART sub-records; default: ignored. */
+
+  /** A root or reachability marker with only an object id: 0x89 interned string, 0x8a finalizing, 0x8b debugger,
+   *  0x8c reference cleanup, 0x8d VM internal, 0x90 unreachable. */
+  default void rootAndroid(int tag, long objId) {}
+
+  default void rootJNIMonitor(long objId, int threadSerialNum, int stackDepth) {}
+
+  /** A primitive array recorded without its elements. */
+  default void primArrayNoDataDump(long objId, int stackTraceSerialNum, int length, byte elemType) {}
+
+  /** Starts a new heap (Android: app, image, zygote); applies to the sub-records that follow. */
+  default void heapDumpInfo(int heapType, long heapNameStringId) {}
+
 }
